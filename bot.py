@@ -1,6 +1,7 @@
 import os
 import io
 import gc
+import uuid
 import asyncio
 import random
 import html
@@ -10,6 +11,7 @@ import json
 import aiohttp
 import tempfile
 import builtins
+import simpleeval
 from aiogram import BaseMiddleware
 from datetime import datetime, timezone
 from aiohttp import web
@@ -23,6 +25,7 @@ from aiogram.types import (
 )
 from aiogram.exceptions import TelegramBadRequest
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import ReturnDocument
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -42,6 +45,9 @@ from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+
+# Защита от DoS через возведение в гигантскую степень (например, 9^999999)
+simpleeval.MAX_POWER = 500
 
 # Принудительный сброс буфера логов для Render, чтобы все print() отображались мгновенно
 _orig_print = builtins.print
@@ -73,6 +79,8 @@ GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
 GOOGLE_REFRESH_TOKEN = os.environ.get("GOOGLE_REFRESH_TOKEN", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+GROQ_CLONE_MODEL = os.environ.get("GROQ_CLONE_MODEL", "llama-3.3-70b-versatile")
+OPENAI_CLONE_MODEL = os.environ.get("OPENAI_CLONE_MODEL", "gpt-4o-mini")
 
 MENU_PHOTO = "https://files.catbox.moe/bph5iz.webp"
 CAPTION_LIMIT = 1024
@@ -341,6 +349,7 @@ try:
     users_collection = db['users']
     archive_collection = db['chat_archive']
     mutes_collection = db['mutes']
+    ai_clone_collection = db['ai_clone']
 except Exception as e:
     print(f"Ошибка БД: {e}")
 
@@ -348,19 +357,26 @@ connections_cache: dict[str, dict] = {}
 users_cache: dict[int, dict] = {}
 muted_chats: dict[str, float | None] = {}
 afk_cooldowns = TTLCache(maxsize=1000, ttl=300)
-active_amute: dict[str, dict] = {}
+active_amute: TTLCache = TTLCache(maxsize=500, ttl=3600)
 action_dedup = TTLCache(maxsize=1000, ttl=4)
 self_destruct_ids = TTLCache(maxsize=500, ttl=30)
 active_fakes: dict[str, asyncio.Task] = {}
 copied_messages_cache = {}
-_amute_lock: dict[str, asyncio.Lock] = {}
+_amute_lock: TTLCache = TTLCache(maxsize=500, ttl=3600)
 _handled_msg_ids: TTLCache = TTLCache(maxsize=2000, ttl=30)
+_balance_locks: TTLCache = TTLCache(maxsize=1000, ttl=600)
 
-# Кэши для мини-игр
+# Кэши для мини-игр (ключи — короткий 6-символьный game_id для защиты от лимита 64 байта callback_data)
 ttt_games: TTLCache = TTLCache(maxsize=300, ttl=600)
 rps_games: TTLCache = TTLCache(maxsize=300, ttl=600)
 mines_games: TTLCache = TTLCache(maxsize=300, ttl=600)
 battleship_games: TTLCache = TTLCache(maxsize=200, ttl=1200)
+
+# Кэш ИИ-клона (только для SUPERADMIN_ID)
+# ключ: f"{conn_id}_{peer_id}" -> {"conn_id": str, "peer_id": int, "mode": "auto"|"suggest", "prompt": str}
+ai_clone_chats: dict[str, dict] = {}
+_clone_pending_tasks: dict[str, asyncio.Task] = {}
+_clone_suggestions: TTLCache = TTLCache(maxsize=200, ttl=1800)
 
 # Ставки и награды для мини-игр
 TTT_BET, TTT_WIN = 10, 20
@@ -383,70 +399,94 @@ def _parse_optional_bet(text: str) -> int:
     return 0
 
 
+def _short_id() -> str:
+    return uuid.uuid4().hex[:6]
+
+
+async def _ensure_user_cache(user_id: int) -> dict:
+    """Безопасно подгружает полный документ пользователя в users_cache, предотвращая частичную перезапись."""
+    doc = users_cache.get(user_id)
+    if doc is not None and doc.get("_loaded"):
+        return doc
+    db_doc = await users_collection.find_one({"user_id": user_id})
+    if db_doc:
+        db_doc["_loaded"] = True
+        users_cache[user_id] = db_doc
+        return db_doc
+    fresh = {"user_id": user_id, "balance": 100, "_loaded": True}
+    users_cache[user_id] = fresh
+    return fresh
+
+
+def _get_balance_lock(user_id: int) -> asyncio.Lock:
+    lock = _balance_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _balance_locks[user_id] = lock
+    return lock
+
+
 # ==========================================
 # СИСТЕМА БАЛАНСА И ЕЖЕДНЕВНЫХ БОНУСОВ
 # ==========================================
 async def get_user_balance(user_id: int) -> int:
     today_str = datetime.now(timezone.utc).date().isoformat()
-    user_doc = users_cache.get(user_id)
-    if user_doc is None or "balance" not in user_doc or "last_bonus_date" not in user_doc:
-        db_doc = await users_collection.find_one({"user_id": user_id})
-        if db_doc:
-            user_doc = db_doc
-        else:
-            user_doc = {"user_id": user_id, "balance": 100, "last_bonus_date": None}
-        users_cache[user_id] = user_doc
+    async with _get_balance_lock(user_id):
+        user_doc = await _ensure_user_cache(user_id)
+        balance = int(user_doc.get("balance", 100))
+        last_bonus_date = user_doc.get("last_bonus_date")
 
-    balance = int(user_doc.get("balance", 100))
-    last_bonus_date = user_doc.get("last_bonus_date")
+        if last_bonus_date != today_str:
+            balance += 100
+            user_doc["balance"] = balance
+            user_doc["last_bonus_date"] = today_str
+            users_cache[user_id] = user_doc
+            with suppress(Exception):
+                await users_collection.update_one(
+                    {"user_id": user_id},
+                    {"$set": {"user_id": user_id, "balance": balance, "last_bonus_date": today_str}},
+                    upsert=True
+                )
+            with suppress(Exception):
+                await bot.send_message(
+                    chat_id=user_id,
+                    text=(
+                        "🎁 <b>Ежедневный бонус!</b>\n"
+                        f"Вам начислено <b>+100 монет</b>.\n"
+                        f"💰 Текущий баланс: <b>{balance} монет</b>."
+                    ),
+                    parse_mode="HTML"
+                )
 
-    if last_bonus_date != today_str:
-        balance += 100
-        user_doc["balance"] = balance
-        user_doc["last_bonus_date"] = today_str
-        users_cache[user_id] = user_doc
-        with suppress(Exception):
-            await users_collection.update_one(
-                {"user_id": user_id},
-                {"$set": {"user_id": user_id, "balance": balance, "last_bonus_date": today_str}},
-                upsert=True
-            )
-        with suppress(Exception):
-            await bot.send_message(
-                chat_id=user_id,
-                text=(
-                    "🎁 <b>Ежедневный бонус!</b>\n"
-                    f"Вам начислено <b>+100 монет</b>.\n"
-                    f"💰 Текущий баланс: <b>{balance} монет</b>."
-                ),
-                parse_mode="HTML"
-            )
-
-    return balance
+        return balance
 
 
 async def update_user_balance(user_id: int, delta: int) -> int:
-    user_doc = users_cache.get(user_id)
-    if user_doc is None or "balance" not in user_doc:
-        db_doc = await users_collection.find_one({"user_id": user_id})
-        if db_doc:
-            user_doc = db_doc
-        else:
-            user_doc = {"user_id": user_id, "balance": 100}
+    async with _get_balance_lock(user_id):
+        user_doc = await _ensure_user_cache(user_id)
+        current_balance = int(user_doc.get("balance", 100))
+        new_balance = max(0, current_balance + delta)
+        actual_delta = new_balance - current_balance
+
+        try:
+            updated = await users_collection.find_one_and_update(
+                {"user_id": user_id},
+                {"$inc": {"balance": actual_delta}, "$setOnInsert": {"user_id": user_id}},
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+            if updated and "balance" in updated:
+                val = int(updated["balance"])
+                if val < 0:
+                    val = 0
+                    await users_collection.update_one({"user_id": user_id}, {"$set": {"balance": 0}})
+                new_balance = val
+        except Exception as e:
+            print(f"update_user_balance error: {e}")
+
+        user_doc["balance"] = new_balance
         users_cache[user_id] = user_doc
-
-    current_balance = int(user_doc.get("balance", 100))
-    new_balance = max(0, current_balance + delta)
-    user_doc["balance"] = new_balance
-    users_cache[user_id] = user_doc
-
-    with suppress(Exception):
-        await users_collection.update_one(
-            {"user_id": user_id},
-            {"$set": {"user_id": user_id, "balance": new_balance}},
-            upsert=True
-        )
-    return new_balance
+        return new_balance
 
 
 # ==========================================
@@ -538,7 +578,8 @@ async def handle_owner_activity(owner_id: int, peer_id: int):
             {"$set": {"is_afk": False}}
         )
         if result.modified_count > 0:
-            users_cache.setdefault(owner_id, {})["is_afk"] = False
+            doc = await _ensure_user_cache(owner_id)
+            doc["is_afk"] = False
             with suppress(Exception):
                 await bot.send_message(
                     chat_id=owner_id,
@@ -547,6 +588,462 @@ async def handle_owner_activity(owner_id: int, peer_id: int):
                 )
     except Exception as e:
         print(f"handle_owner_activity error: {e}")
+
+
+# ==========================================
+# ИИ-КЛОН (ТОЛЬКО ДЛЯ SUPERADMIN_ID)
+# ==========================================
+def _get_clone_llm_config() -> tuple[str | None, str | None, str | None]:
+    if GROQ_API_KEY:
+        return "https://api.groq.com/openai/v1/chat/completions", GROQ_API_KEY, GROQ_CLONE_MODEL
+    if OPENAI_API_KEY:
+        return "https://api.openai.com/v1/chat/completions", OPENAI_API_KEY, OPENAI_CLONE_MODEL
+    return None, None, None
+
+
+async def _call_clone_llm(messages: list[dict], temperature: float = 0.8, max_tokens: int = 280) -> str | None:
+    api_url, api_key, model_name = _get_clone_llm_config()
+    if not api_url or not api_key:
+        return None
+
+    payload = {
+        "model": model_name,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    session = get_http_session()
+    try:
+        async with session.post(
+            api_url,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                choices = data.get("choices") or []
+                if choices:
+                    content = (choices[0].get("message") or {}).get("content") or ""
+                    return content.strip()
+            else:
+                err = await resp.text()
+                print(f"❌ AI Clone LLM {resp.status}: {err[:200]}")
+    except Exception as e:
+        print(f"❌ AI Clone LLM error: {e}")
+    return None
+
+
+async def _collect_clone_context(conn_id: str, peer_id: int) -> tuple[list[str], list[dict]]:
+    """Собирает примеры стиля владельца и последние сообщения текущего диалога из chat_archive."""
+    # 1. Примеры стиля владельца (сначала из этого чата, затем добираем из других чатов владельца)
+    style_samples: list[str] = []
+    chat_own = await archive_collection.find(
+        {
+            "owner_id": SUPERADMIN_ID,
+            "conn_id": conn_id,
+            "chat_id": peer_id,
+            "is_owner": True,
+            "text": {"$ne": ""},
+        }
+    ).sort("created_at", -1).limit(18).to_list(length=18)
+
+    for m in chat_own:
+        t = (m.get("text") or "").strip()
+        if t and not t.startswith(".") and len(t) <= 300:
+            style_samples.append(t)
+
+    if len(style_samples) < 15:
+        need = 22 - len(style_samples)
+        global_own = await archive_collection.find(
+            {
+                "owner_id": SUPERADMIN_ID,
+                "is_owner": True,
+                "text": {"$ne": ""},
+            }
+        ).sort("created_at", -1).limit(need * 2).to_list(length=need * 2)
+        for m in global_own:
+            t = (m.get("text") or "").strip()
+            if t and not t.startswith(".") and len(t) <= 300 and t not in style_samples:
+                style_samples.append(t)
+                if len(style_samples) >= 22:
+                    break
+
+    # 2. Контекст текущего диалога (последние 14 сообщений)
+    recent_docs = await archive_collection.find(
+        {"conn_id": conn_id, "chat_id": peer_id}
+    ).sort("created_at", -1).limit(14).to_list(length=14)
+    recent_docs.reverse()
+
+    history: list[dict] = []
+    for d in recent_docs:
+        txt = (d.get("text") or "").strip()
+        if not txt and d.get("media_type"):
+            txt = f"[отправил {d['media_type']}]"
+        if not txt or txt.startswith("."):
+            continue
+        role = "assistant" if d.get("is_owner") else "user"
+        history.append({"role": role, "content": txt[:500]})
+
+    return style_samples, history
+
+
+async def _generate_clone_reply(conn_id: str, peer_id: int, chat_prompt: str = "", multi: bool = False):
+    """Генерирует 1 ответ (auto) или 3 варианта (suggest) в точном стиле SUPERADMIN_ID."""
+    admin_doc = await _ensure_user_cache(SUPERADMIN_ID)
+    global_persona = (admin_doc.get("clone_global_prompt") or "").strip()
+    style_samples, history = await _collect_clone_context(conn_id, peer_id)
+
+    samples_block = "\n".join(f"- {s}" for s in style_samples[:20]) if style_samples else "- ок, ща гляну\n- понял тебя"
+
+    extra_rules = []
+    if global_persona:
+        extra_rules.append(f"Глобальные правила владельца: {global_persona}")
+    if chat_prompt:
+        extra_rules.append(f"Особая установка для ЭТОГО чата: {chat_prompt}")
+    extra_str = ("\n" + "\n".join(extra_rules)) if extra_rules else ""
+
+    if not multi:
+        system_prompt = (
+            "Ты — цифровой клон владельца Telegram-аккаунта. Отвечай собеседнику ТОЧНО от лица владельца, "
+            "максимально копируя его стиль письма: длину фраз, регистр (строчные/заглавные), пунктуацию, сленг и эмодзи.\n"
+            "НИКОГДА не признавайся, что ты ИИ или бот. Не пиши канцеляритом и не будь излишне вежливым, если владелец так не пишет.\n"
+            "Отвечай коротко и естественно, как в живой переписке в Telegram (1–2 коротких предложения). "
+            "Верни ТОЛЬКО текст самого ответа, без кавычек и пояснений."
+            f"{extra_str}\n\n"
+            f"Примеры реальных сообщений владельца:\n{samples_block}"
+        )
+        msgs = [{"role": "system", "content": system_prompt}] + history
+        if not history:
+            msgs.append({"role": "user", "content": "Привет"})
+        reply = await _call_clone_llm(msgs, temperature=0.82, max_tokens=220)
+        if not reply:
+            return None
+        return reply.strip().strip('"').strip("«»")
+
+    system_prompt = (
+        "Ты — суфлёр владельца Telegram-аккаунта. Придумай ровно 3 разных варианта ответа собеседнику "
+        "в стиле владельца (1 — короткий/быстрый, 2 — обычный живой, 3 — чуть развёрнутее или с лёгким юмором).\n"
+        "Копируй сленг, регистр и пунктуацию владельца. Не пиши как бот.\n"
+        "Верни СТРОГО валидный JSON-массив из 3 строк, например: [\"вариант 1\", \"вариант 2\", \"вариант 3\"]. "
+        "Никакого лишнего текста до или после JSON."
+        f"{extra_str}\n\n"
+        f"Примеры реальных сообщений владельца:\n{samples_block}"
+    )
+    msgs = [{"role": "system", "content": system_prompt}] + history
+    if not history:
+        msgs.append({"role": "user", "content": "Привет"})
+
+    raw = await _call_clone_llm(msgs, temperature=0.88, max_tokens=400)
+    if not raw:
+        return None
+
+    # Парсим JSON-массив из ответа
+    variants: list[str] = []
+    match = re.search(r"\[.*\]", raw, re.DOTALL)
+    if match:
+        with suppress(Exception):
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, list):
+                variants = [str(x).strip() for x in parsed if str(x).strip()][:3]
+
+    if not variants:
+        lines = [re.sub(r"^\s*[\d\-\*\.\)]+\s*", "", ln).strip().strip('"') for ln in raw.splitlines() if ln.strip()]
+        variants = [ln for ln in lines if ln][:3]
+
+    return variants or None
+
+
+async def _schedule_clone_response(conn_id: str, peer_id: int, latest_text: str):
+    """Дебаунсит серию сообщений собеседника (2.5с) и запускает автоответ или суфлёр для SUPERADMIN_ID."""
+    key = f"{conn_id}_{peer_id}"
+    old_task = _clone_pending_tasks.pop(key, None)
+    if old_task and not old_task.done():
+        old_task.cancel()
+
+    async def _worker():
+        try:
+            await asyncio.sleep(2.5)
+            cfg = ai_clone_chats.get(key)
+            if not cfg:
+                return
+            if await is_chat_muted(conn_id, peer_id):
+                return
+
+            mode = cfg.get("mode", "auto")
+            chat_prompt = cfg.get("prompt", "")
+
+            if mode == "auto":
+                reply_text = await _generate_clone_reply(conn_id, peer_id, chat_prompt=chat_prompt, multi=False)
+                if not reply_text:
+                    return
+                # Перепроверяем, что клон ещё не выключили пока модель думала
+                if key not in ai_clone_chats:
+                    return
+                with suppress(Exception):
+                    await bot.send_chat_action(
+                        chat_id=peer_id,
+                        action="typing",
+                        business_connection_id=conn_id,
+                    )
+                delay = min(4.0, max(1.2, len(reply_text) * 0.045))
+                await asyncio.sleep(delay)
+                if key not in ai_clone_chats:
+                    return
+                sent = await bot.send_message(
+                    chat_id=peer_id,
+                    text=reply_text,
+                    business_connection_id=conn_id,
+                )
+                if sent:
+                    peer_info = await get_peer_info(conn_id, peer_id)
+                    peer_name = peer_info.get("first_name") or str(peer_id)
+                    with suppress(Exception):
+                        await bot.send_message(
+                            chat_id=SUPERADMIN_ID,
+                            text=(
+                                f"🤖 <b>ИИ-клон ответил {html.escape(peer_name)}:</b>\n"
+                                f"💬 <i>{html.escape(reply_text[:400])}</i>"
+                            ),
+                            parse_mode="HTML",
+                            disable_web_page_preview=True,
+                        )
+            else:
+                variants = await _generate_clone_reply(conn_id, peer_id, chat_prompt=chat_prompt, multi=True)
+                if not variants:
+                    return
+                sid = _short_id()
+                _clone_suggestions[sid] = {
+                    "conn_id": conn_id,
+                    "peer_id": peer_id,
+                    "variants": variants,
+                    "chat_prompt": chat_prompt,
+                    "latest_text": latest_text,
+                }
+                peer_info = await get_peer_info(conn_id, peer_id)
+                peer_name = peer_info.get("first_name") or str(peer_id)
+                uname = f" @{peer_info['username']}" if peer_info.get("username") else ""
+
+                lines = [
+                    f"🧠 <b>Суфлёр · {html.escape(peer_name)}{html.escape(uname)}</b>",
+                    f"📩 <i>{html.escape((latest_text or '[медиа]')[:180])}</i>",
+                    "",
+                ]
+                builder = InlineKeyboardBuilder()
+                nums = ["1️⃣", "2️⃣", "3️⃣"]
+                for idx, v in enumerate(variants):
+                    lines.append(f"{nums[idx]} {html.escape(v)}")
+                    builder.add(_safe_button(text=f"{nums[idx]} Отправить", callback_data=f"clsend|{sid}|{idx}", style="primary"))
+                builder.add(_safe_button(text="🔄 Ещё", callback_data=f"clregen|{sid}"))
+                builder.add(_safe_button(text="✖️ Игнор", callback_data=f"clign|{sid}", style="danger"))
+                builder.adjust(len(variants), 2)
+
+                await _safe_send_msg(
+                    chat_id=SUPERADMIN_ID,
+                    text="\n".join(lines),
+                    reply_markup=builder.as_markup(),
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            print(f"❌ _schedule_clone_response error: {e}")
+        finally:
+            if _clone_pending_tasks.get(key) is asyncio.current_task():
+                _clone_pending_tasks.pop(key, None)
+
+    _clone_pending_tasks[key] = asyncio.create_task(_worker())
+
+
+@dp.business_message(F.text.lower().regexp(r"^\.клон(?:\s+.*)?$"))
+async def cmd_ai_clone(message: Message):
+    # СТРОГО ТОЛЬКО ДЛЯ SUPERADMIN_ID
+    if not message.from_user or message.from_user.id != SUPERADMIN_ID:
+        return
+
+    conn_id = message.business_connection_id
+    owner_data = connections_cache.get(conn_id) or await connections_collection.find_one({"business_connection_id": conn_id})
+    if not owner_data or owner_data.get("user_id") != SUPERADMIN_ID:
+        return
+
+    peer_id = message.chat.id
+    key = f"{conn_id}_{peer_id}"
+    await handle_owner_activity(SUPERADMIN_ID, peer_id)
+
+    with suppress(Exception):
+        await bot.delete_business_messages(business_connection_id=conn_id, message_ids=[message.message_id])
+
+    api_url, _, model_name = _get_clone_llm_config()
+    if not api_url:
+        await _send_ephemeral_or_dm(
+            peer_id, SUPERADMIN_ID,
+            "⚠️ <b>ИИ-клон:</b> не задан <code>GROQ_API_KEY</code> или <code>OPENAI_API_KEY</code> в переменных окружения."
+        )
+        return
+
+    raw = message.text[5:].strip()
+    low = raw.lower()
+    peer_info = await get_peer_info(conn_id, peer_id)
+    peer_name = peer_info.get("first_name") or str(peer_id)
+
+    if low in ("стоп", "stop", "выкл", "off"):
+        ai_clone_chats.pop(key, None)
+        old_t = _clone_pending_tasks.pop(key, None)
+        if old_t and not old_t.done():
+            old_t.cancel()
+        with suppress(Exception):
+            await ai_clone_collection.delete_one({"key": key})
+        await _send_ephemeral_or_dm(
+            peer_id, SUPERADMIN_ID,
+            f"🛑 <b>ИИ-клон выключен</b> для чата с <b>{html.escape(peer_name)}</b>."
+        )
+        return
+
+    if low in ("статус", "status", "инфо"):
+        cfg = ai_clone_chats.get(key)
+        if not cfg:
+            await _send_ephemeral_or_dm(
+                peer_id, SUPERADMIN_ID,
+                f"🤖 <b>ИИ-клон ({html.escape(peer_name)}):</b> ВЫКЛ\nМодель: <code>{html.escape(model_name or '')}</code>"
+            )
+            return
+        mode_lbl = "🤖 Автопилот" if cfg.get("mode") == "auto" else "🧠 Суфлёр (в ЛС)"
+        pr = cfg.get("prompt") or "—"
+        await _send_ephemeral_or_dm(
+            peer_id, SUPERADMIN_ID,
+            f"🤖 <b>ИИ-клон ({html.escape(peer_name)}):</b> ВКЛ\n"
+            f"• Режим: <b>{mode_lbl}</b>\n"
+            f"• Установка: <i>{html.escape(pr)}</i>\n"
+            f"• Модель: <code>{html.escape(model_name or '')}</code>"
+        )
+        return
+
+    if low.startswith(("промпт ", "prompt ")):
+        custom_prompt = raw.split(maxsplit=1)[1].strip()
+        cfg = ai_clone_chats.get(key) or {"key": key, "conn_id": conn_id, "peer_id": peer_id, "mode": "auto", "prompt": ""}
+        cfg["prompt"] = "" if custom_prompt.lower() in ("сброс", "reset", "-") else custom_prompt
+        cfg["peer_name"] = peer_name
+        ai_clone_chats[key] = cfg
+        with suppress(Exception):
+            await ai_clone_collection.update_one({"key": key}, {"$set": cfg}, upsert=True)
+        await _send_ephemeral_or_dm(
+            peer_id, SUPERADMIN_ID,
+            f"📝 <b>Установка ИИ-клона обновлена</b> ({html.escape(peer_name)}):\n"
+            f"<i>{html.escape(cfg['prompt'] or 'сброшена')}</i>"
+        )
+        return
+
+    mode = "suggest" if low.startswith(("суфлер", "суфлёр", "suggest", "подсказ")) else "auto"
+    existing_prompt = (ai_clone_chats.get(key) or {}).get("prompt", "")
+    cfg = {
+        "key": key,
+        "conn_id": conn_id,
+        "peer_id": peer_id,
+        "peer_name": peer_name,
+        "mode": mode,
+        "prompt": existing_prompt,
+    }
+    ai_clone_chats[key] = cfg
+    with suppress(Exception):
+        await ai_clone_collection.update_one({"key": key}, {"$set": cfg}, upsert=True)
+
+    mode_lbl = "🤖 Автопилот (сам отвечает)" if mode == "auto" else "🧠 Суфлёр (3 варианта в ЛС)"
+    await _send_ephemeral_or_dm(
+        peer_id, SUPERADMIN_ID,
+        f"✅ <b>ИИ-клон включён</b> для <b>{html.escape(peer_name)}</b>\n"
+        f"• Режим: <b>{mode_lbl}</b>\n"
+        f"• Модель: <code>{html.escape(model_name or '')}</code>\n"
+        f"<i>Отключить: <code>.клон стоп</code></i>"
+    )
+
+
+@dp.callback_query(F.data.startswith("clsend|"))
+async def clone_send_variant_cb(call: CallbackQuery):
+    if call.from_user.id != SUPERADMIN_ID:
+        return
+    parts = call.data.split("|")
+    if len(parts) != 3:
+        return
+    _, sid, idx_str = parts
+    data = _clone_suggestions.pop(sid, None)
+    if not data:
+        with suppress(TelegramBadRequest):
+            await call.answer("Варианты устарели", show_alert=True)
+        return
+    idx = int(idx_str)
+    variants = data.get("variants") or []
+    if idx < 0 or idx >= len(variants):
+        return
+
+    chosen = variants[idx]
+    with suppress(Exception):
+        await bot.send_message(
+            chat_id=data["peer_id"],
+            text=chosen,
+            business_connection_id=data["conn_id"],
+        )
+    await _safe_edit_msg(call.message, f"✅ <b>Отправлено в чат:</b>\n{html.escape(chosen)}", reply_markup=None)
+    with suppress(TelegramBadRequest):
+        await call.answer("Отправлено!")
+
+
+@dp.callback_query(F.data.startswith("clregen|"))
+async def clone_regen_variant_cb(call: CallbackQuery):
+    if call.from_user.id != SUPERADMIN_ID:
+        return
+    parts = call.data.split("|")
+    if len(parts) != 2:
+        return
+    sid = parts[1]
+    data = _clone_suggestions.get(sid)
+    if not data:
+        with suppress(TelegramBadRequest):
+            await call.answer("Сессия устарела", show_alert=True)
+        return
+    with suppress(TelegramBadRequest):
+        await call.answer("Генерирую новые варианты...")
+
+    variants = await _generate_clone_reply(
+        data["conn_id"], data["peer_id"], chat_prompt=data.get("chat_prompt", ""), multi=True
+    )
+    if not variants:
+        return
+    data["variants"] = variants
+    _clone_suggestions[sid] = data
+
+    peer_info = await get_peer_info(data["conn_id"], data["peer_id"])
+    peer_name = peer_info.get("first_name") or str(data["peer_id"])
+    lines = [
+        f"🧠 <b>Суфлёр · {html.escape(peer_name)} (обновлено)</b>",
+        f"📩 <i>{html.escape((data.get('latest_text') or '[медиа]')[:180])}</i>",
+        "",
+    ]
+    builder = InlineKeyboardBuilder()
+    nums = ["1️⃣", "2️⃣", "3️⃣"]
+    for idx, v in enumerate(variants):
+        lines.append(f"{nums[idx]} {html.escape(v)}")
+        builder.add(_safe_button(text=f"{nums[idx]} Отправить", callback_data=f"clsend|{sid}|{idx}", style="primary"))
+    builder.add(_safe_button(text="🔄 Ещё", callback_data=f"clregen|{sid}"))
+    builder.add(_safe_button(text="✖️ Игнор", callback_data=f"clign|{sid}", style="danger"))
+    builder.adjust(len(variants), 2)
+
+    await _safe_edit_msg(call.message, "\n".join(lines), reply_markup=builder.as_markup())
+
+
+@dp.callback_query(F.data.startswith("clign|"))
+async def clone_ignore_variant_cb(call: CallbackQuery):
+    if call.from_user.id != SUPERADMIN_ID:
+        return
+    parts = call.data.split("|")
+    if len(parts) == 2:
+        _clone_suggestions.pop(parts[1], None)
+    await _safe_edit_msg(call.message, "✖️ <i>Пропущено.</i>", reply_markup=None)
+    with suppress(TelegramBadRequest):
+        await call.answer()
 
 
 # ==========================================
@@ -717,7 +1214,8 @@ def get_drive_service():
 
 
 def _find_folder(service, name: str, parent_id: str | None) -> str | None:
-    q = f"name = '{name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    safe_name = name.replace("\\", "\\\\").replace("'", "\\'")
+    q = f"name = '{safe_name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
     if parent_id:
         q += f" and '{parent_id}' in parents"
     try:
@@ -1428,6 +1926,16 @@ OPERATORS = {
 }
 
 
+def safe_math_eval(expr: str):
+    """Безопасное вычисление математического выражения с защитой от переполнения степеней."""
+    if expr.count("**") > 2:
+        raise ValueError("Слишком много степеней")
+    val = simple_eval(expr)
+    if isinstance(val, (int, float)) and abs(val) > 1e30:
+        raise ValueError("Слишком большое число")
+    return val
+
+
 def parse_math_expression(text: str) -> str:
     text = text.lower().strip()
     for word, op in sorted(OPERATORS.items(), key=lambda x: -len(x[0])):
@@ -1588,7 +2096,7 @@ async def send_currency_conversion(message: Message, amount: float, from_cur: st
     if not owner_id:
         owner_id = message.from_user.id
 
-    owner_settings = users_cache.get(owner_id) or await users_collection.find_one({"user_id": owner_id}) or {}
+    owner_settings = await _ensure_user_cache(owner_id)
     display_currencies = owner_settings.get("display_currencies", ["RUB", "STARS", "TON", "USDT"])
 
     if from_cur == "USD":
@@ -1656,7 +2164,7 @@ def parse_mixed_currency(text: str):
                 parsed_expr = parse_math_expression(num_str)
                 if not parsed_expr:
                     return None
-                num = float(simple_eval(parsed_expr))
+                num = float(safe_math_eval(parsed_expr))
         except Exception:
             return None
 
@@ -1702,7 +2210,7 @@ async def eval_mixed_currency(parsed):
 
 async def send_mixed_currency_conversion(message, parsed, result_usdt, owner_id):
     conn_id = getattr(message, "business_connection_id", None)
-    owner_settings = users_cache.get(owner_id) or await users_collection.find_one({"user_id": owner_id}) or {}
+    owner_settings = await _ensure_user_cache(owner_id)
     display_currencies = list(owner_settings.get("display_currencies", ["RUB", "STARS", "TON", "USDT"]))
 
     expr_parts = []
@@ -1748,6 +2256,7 @@ class UserStates(StatesGroup):
     waiting_for_afk_text = State()
     waiting_for_afk_time = State()
     waiting_for_give_coins = State()
+    waiting_for_clone_persona = State()
 
 
 def check_auto_afk(start_h: int, end_h: int, tz_offset: int = 3) -> bool:
@@ -1805,8 +2314,17 @@ async def _warmup_db_and_caches():
 
         all_users = await users_collection.find({}).to_list(length=None)
         for u in all_users:
+            u["_loaded"] = True
             users_cache[u["user_id"]] = u
-        print(f"✅ Прогрет RAM-кэш: {len(connections_cache)} подключений, {len(users_cache)} юзеров")
+
+        stored_clones = await ai_clone_collection.find({}).to_list(length=None)
+        for cl in stored_clones:
+            if cl.get("key"):
+                ai_clone_chats[cl["key"]] = cl
+        print(
+            f"✅ Прогрет RAM-кэш: {len(connections_cache)} подключений, "
+            f"{len(users_cache)} юзеров, {len(ai_clone_chats)} ИИ-клонов"
+        )
     except Exception as e:
         print(f"Ошибка прогрева кэша: {e}")
 
@@ -1817,6 +2335,8 @@ async def _warmup_db_and_caches():
         await archive_collection.create_index([("conn_id", 1), ("chat_id", 1), ("is_owner", 1), ("created_at", -1)])
     with suppress(Exception):
         await mutes_collection.create_index([("mute_key", 1)], unique=True)
+    with suppress(Exception):
+        await ai_clone_collection.create_index([("key", 1)], unique=True)
 
 
 async def on_startup():
@@ -1858,7 +2378,7 @@ dp.startup.register(on_startup)
 # ГЛАВНОЕ МЕНЮ
 # ==========================================
 async def get_user_main_kb(user_id: int):
-    user_data = users_cache.get(user_id) or await users_collection.find_one({"user_id": user_id}) or {}
+    user_data = await _ensure_user_cache(user_id)
     is_afk = user_data.get("is_afk", False)
     format_mode = user_data.get("format_mode", [])
     if not isinstance(format_mode, list):
@@ -1896,9 +2416,7 @@ async def cmd_start(message: Message, state: FSMContext):
             {"$setOnInsert": {"user_id": uid, "balance": 100}},
             upsert=True
         )
-        if uid not in users_cache:
-            users_cache[uid] = await users_collection.find_one({"user_id": uid}) or {"user_id": uid, "balance": 100}
-
+    await _ensure_user_cache(uid)
     await get_user_balance(uid)
 
     if uid != SUPERADMIN_ID and not await is_bot_connected(uid):
@@ -1952,7 +2470,7 @@ async def user_main_handler(call: CallbackQuery, state: FSMContext):
 # ==========================================
 async def _render_format_menu(call: CallbackQuery):
     uid = call.from_user.id
-    user_data = users_cache.get(uid) or await users_collection.find_one({"user_id": uid}) or {}
+    user_data = await _ensure_user_cache(uid)
     mode = user_data.get("format_mode", [])
     if not isinstance(mode, list):
         mode = []
@@ -1995,7 +2513,7 @@ async def format_toggle_handler(call: CallbackQuery):
     if key not in ("caps", "bold", "italic"):
         return
 
-    user_data = users_cache.get(uid) or await users_collection.find_one({"user_id": uid}) or {}
+    user_data = await _ensure_user_cache(uid)
     mode = list(user_data.get("format_mode", []))
 
     if key in mode:
@@ -2008,14 +2526,14 @@ async def format_toggle_handler(call: CallbackQuery):
         {"$set": {"format_mode": mode}},
         upsert=True
     )
-    users_cache.setdefault(uid, {})["format_mode"] = mode
+    user_data["format_mode"] = mode
     await _render_format_menu(call)
 
 
 @dp.callback_query(F.data == "format_preview")
 async def format_preview_handler(call: CallbackQuery):
     uid = call.from_user.id
-    user_data = users_cache.get(uid) or await users_collection.find_one({"user_id": uid}) or {}
+    user_data = await _ensure_user_cache(uid)
     mode = user_data.get("format_mode", [])
     if not mode:
         with suppress(TelegramBadRequest):
@@ -2289,8 +2807,9 @@ async def download_archive(call: CallbackQuery):
 # ==========================================
 def get_admin_main_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
+        [_safe_button(text="🤖 ИИ-клон (только админ)", callback_data="admin_clone", style="primary")],
         [_safe_button(text="💰 Выдать монеты", callback_data="admin_give_coins", style="success")],
-        [_safe_button(text="📊 Статистика", callback_data="admin_stats", style="primary")],
+        [_safe_button(text="📊 Статистика", callback_data="admin_stats")],
         [_safe_button(text="💼 Мои твинки", callback_data="admin_twinks")],
         [_safe_button(text="🔇 Активные муты", callback_data="admin_mutes")],
     ])
@@ -2311,6 +2830,117 @@ async def back_to_main_admin(call: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     await show_menu(call, "👑 <b>Панель управления:</b>", get_admin_main_kb(), with_photo=True)
+
+
+@dp.callback_query(F.data == "admin_clone")
+async def admin_clone_menu(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != SUPERADMIN_ID:
+        with suppress(TelegramBadRequest):
+            await call.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+
+    api_url, _, model_name = _get_clone_llm_config()
+    admin_doc = await _ensure_user_cache(SUPERADMIN_ID)
+    global_persona = (admin_doc.get("clone_global_prompt") or "").strip() or "не заданы"
+
+    builder = InlineKeyboardBuilder()
+    for key, cfg in list(ai_clone_chats.items()):
+        p_name = cfg.get("peer_name") or str(cfg.get("peer_id"))
+        m_icon = "🤖" if cfg.get("mode") == "auto" else "🧠"
+        builder.add(_safe_button(text=f"{m_icon} {p_name} (выкл)"[:55], callback_data=f"admcloff|{cfg['peer_id']}"))
+    builder.add(_safe_button(text="📝 Глобальные правила клона", callback_data="admclpersona", style="primary"))
+    if ai_clone_chats:
+        builder.add(_safe_button(text="🛑 Выключить везде", callback_data="admclalloff", style="danger"))
+    builder.add(_safe_button(text="🔙 Назад", callback_data="admin_main"))
+    builder.adjust(1)
+
+    status_llm = f"<code>{html.escape(model_name or '')}</code>" if api_url else "❌ <b>нет GROQ_API_KEY / OPENAI_API_KEY</b>"
+    text = (
+        "🤖 <b>ИИ-клон (только для Супер-Админа)</b>\n\n"
+        f"• Модель: {status_llm}\n"
+        f"• Активных чатов: <b>{len(ai_clone_chats)}</b>\n"
+        f"• Глобальные правила: <i>{html.escape(global_persona[:160])}</i>\n\n"
+        "<b>Команды в бизнес-чате:</b>\n"
+        "• <code>.клон</code> — автопилот в чате\n"
+        "• <code>.клон суфлер</code> — 3 варианта в ЛС\n"
+        "• <code>.клон промпт [текст]</code> — установка для чата\n"
+        "• <code>.клон стоп</code> — выключить"
+    )
+    await show_menu(call, text, builder.as_markup(), with_photo=True)
+
+
+@dp.callback_query(F.data.startswith("admcloff|"))
+async def admin_clone_turn_off_one(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != SUPERADMIN_ID:
+        return
+    peer_str = call.data.split("|")[1]
+    for key in list(ai_clone_chats.keys()):
+        if key.endswith(f"_{peer_str}"):
+            ai_clone_chats.pop(key, None)
+            old_t = _clone_pending_tasks.pop(key, None)
+            if old_t and not old_t.done():
+                old_t.cancel()
+            with suppress(Exception):
+                await ai_clone_collection.delete_one({"key": key})
+    with suppress(TelegramBadRequest):
+        await call.answer("ИИ-клон выключен")
+    await admin_clone_menu(call, state)
+
+
+@dp.callback_query(F.data == "admclalloff")
+async def admin_clone_turn_off_all(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != SUPERADMIN_ID:
+        return
+    ai_clone_chats.clear()
+    for t in list(_clone_pending_tasks.values()):
+        if not t.done():
+            t.cancel()
+    _clone_pending_tasks.clear()
+    with suppress(Exception):
+        await ai_clone_collection.delete_many({})
+    with suppress(TelegramBadRequest):
+        await call.answer("ИИ-клон выключен во всех чатах")
+    await admin_clone_menu(call, state)
+
+
+@dp.callback_query(F.data == "admclpersona")
+async def admin_clone_set_persona(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != SUPERADMIN_ID:
+        return
+    await state.set_state(UserStates.waiting_for_clone_persona)
+    builder = InlineKeyboardBuilder()
+    builder.add(_safe_button(text="🔙 Отмена", callback_data="admin_clone", style="danger"))
+    await show_menu(
+        call,
+        "📝 <b>Глобальные правила ИИ-клона</b>\n\n"
+        "Напиши, как клон должен себя вести во всех чатах (например: <i>«пиши без точек в конце, кратко, про деньги не обещай»</i>).\n"
+        "Отправь <code>-</code> чтобы сбросить.",
+        builder.as_markup(),
+        with_photo=True,
+    )
+
+
+@dp.message(UserStates.waiting_for_clone_persona)
+async def admin_clone_save_persona(message: Message, state: FSMContext):
+    if message.from_user.id != SUPERADMIN_ID:
+        return
+    if not message.text:
+        await message.answer("⚠️ Отправь текстовое сообщение.")
+        return
+    val = "" if message.text.strip() in ("-", "сброс", "reset") else message.text.strip()[:500]
+    await users_collection.update_one(
+        {"user_id": SUPERADMIN_ID},
+        {"$set": {"clone_global_prompt": val}},
+        upsert=True,
+    )
+    doc = await _ensure_user_cache(SUPERADMIN_ID)
+    doc["clone_global_prompt"] = val
+    await state.clear()
+    await message.answer(
+        f"✅ Глобальные правила ИИ-клона {'сброшены' if not val else 'сохранены'}!",
+        reply_markup=get_admin_main_kb(),
+    )
 
 
 @dp.callback_query(F.data == "admin_give_coins")
@@ -2628,7 +3258,7 @@ async def afk_menu_handler(call: CallbackQuery):
         await show_menu(call, get_connect_text(), kb, with_photo=True)
         return
 
-    user_data = users_cache.get(uid) or await users_collection.find_one({"user_id": uid}) or {}
+    user_data = await _ensure_user_cache(uid)
     is_afk = user_data.get("is_afk", False)
 
     if is_afk:
@@ -2652,7 +3282,7 @@ async def afk_menu_handler(call: CallbackQuery):
 
 
 async def get_afk_settings_kb(user_id: int):
-    user_data = users_cache.get(user_id) or await users_collection.find_one({"user_id": user_id}) or {}
+    user_data = await _ensure_user_cache(user_id)
     auto_afk = user_data.get("auto_afk", False)
     start_h = user_data.get("afk_start", 23)
     end_h = user_data.get("afk_end", 7)
@@ -2683,14 +3313,14 @@ async def toggle_afk_handler(call: CallbackQuery):
     uid = call.from_user.id
     if uid != SUPERADMIN_ID and not await is_bot_connected(uid):
         return
-    user_data = users_cache.get(uid) or await users_collection.find_one({"user_id": uid}) or {}
+    user_data = await _ensure_user_cache(uid)
     new_status = not user_data.get("is_afk", False)
     await users_collection.update_one(
         {"user_id": uid},
         {"$set": {"is_afk": new_status}},
         upsert=True
     )
-    users_cache.setdefault(uid, {})["is_afk"] = new_status
+    user_data["is_afk"] = new_status
     await afk_menu_handler(call)
 
 
@@ -2699,10 +3329,10 @@ async def toggle_auto_afk(call: CallbackQuery):
     uid = call.from_user.id
     if uid != SUPERADMIN_ID and not await is_bot_connected(uid):
         return
-    user_data = users_cache.get(uid) or await users_collection.find_one({"user_id": uid}) or {}
+    user_data = await _ensure_user_cache(uid)
     new_status = not user_data.get("auto_afk", False)
     await users_collection.update_one({"user_id": uid}, {"$set": {"auto_afk": new_status}}, upsert=True)
-    users_cache.setdefault(uid, {})["auto_afk"] = new_status
+    user_data["auto_afk"] = new_status
     kb = await get_afk_settings_kb(uid)
     await show_menu(call, "⚙️ <b>Настройки автоответчика:</b>", kb, with_photo=True)
 
@@ -2712,7 +3342,7 @@ async def afk_set_text(call: CallbackQuery, state: FSMContext):
     uid = call.from_user.id
     if uid != SUPERADMIN_ID and not await is_bot_connected(uid):
         return
-    user_data = users_cache.get(uid) or await users_collection.find_one({"user_id": uid}) or {}
+    user_data = await _ensure_user_cache(uid)
     current = user_data.get("afk_text", "Владелец занят. 💤")
     if current is None:
         current = "Владелец занят. 💤"
@@ -2732,8 +3362,9 @@ async def save_afk_text(message: Message, state: FSMContext):
         await message.answer("⚠️ Отправь <b>текстовое</b> сообщение.", parse_mode="HTML")
         return
     uid = message.from_user.id
-    await users_collection.update_one({"user_id": uid}, {"$set": {"afk_text": message.text}})
-    users_cache.setdefault(uid, {})["afk_text"] = message.text
+    await users_collection.update_one({"user_id": uid}, {"$set": {"afk_text": message.text}}, upsert=True)
+    user_data = await _ensure_user_cache(uid)
+    user_data["afk_text"] = message.text
     kb = await get_afk_settings_kb(uid)
     await message.answer("✅ Сохранено!", reply_markup=kb)
     await state.clear()
@@ -2765,10 +3396,12 @@ async def save_afk_time(message: Message, state: FSMContext):
         if 0 <= start_h <= 23 and 0 <= end_h <= 23:
             await users_collection.update_one(
                 {"user_id": uid},
-                {"$set": {"afk_start": start_h, "afk_end": end_h}}
+                {"$set": {"afk_start": start_h, "afk_end": end_h}},
+                upsert=True
             )
-            users_cache.setdefault(uid, {})["afk_start"] = start_h
-            users_cache[uid]["afk_end"] = end_h
+            user_data = await _ensure_user_cache(uid)
+            user_data["afk_start"] = start_h
+            user_data["afk_end"] = end_h
             kb = await get_afk_settings_kb(uid)
             await message.answer("✅ Сохранено!", reply_markup=kb)
             await state.clear()
@@ -2783,7 +3416,7 @@ async def afk_set_tz(call: CallbackQuery):
     uid = call.from_user.id
     if uid != SUPERADMIN_ID and not await is_bot_connected(uid):
         return
-    user_data = users_cache.get(uid) or await users_collection.find_one({"user_id": uid}) or {}
+    user_data = await _ensure_user_cache(uid)
     current = user_data.get("tz_offset", 3)
 
     builder = InlineKeyboardBuilder()
@@ -2811,7 +3444,8 @@ async def afk_tz_set_handler(call: CallbackQuery):
             {"$set": {"tz_offset": offset}},
             upsert=True
         )
-        users_cache.setdefault(uid, {})["tz_offset"] = offset
+        user_data = await _ensure_user_cache(uid)
+        user_data["tz_offset"] = offset
     await afk_settings_handler(call)
 
 
@@ -2826,7 +3460,7 @@ async def currency_settings_handler(call: CallbackQuery):
         await show_menu(call, get_connect_text(), kb, with_photo=True)
         return
 
-    owner_settings = users_cache.get(uid) or await users_collection.find_one({"user_id": uid}) or {}
+    owner_settings = await _ensure_user_cache(uid)
     display = owner_settings.get("display_currencies", ["RUB", "STARS", "TON", "USDT"])
 
     builder = InlineKeyboardBuilder()
@@ -2850,7 +3484,7 @@ async def currency_toggle_handler(call: CallbackQuery):
     if len(parts) != 2:
         return
     cur = parts[1]
-    owner_settings = users_cache.get(uid) or await users_collection.find_one({"user_id": uid}) or {}
+    owner_settings = await _ensure_user_cache(uid)
     display = list(owner_settings.get("display_currencies", ["RUB", "STARS", "TON", "USDT"]))
     if cur in display:
         display.remove(cur)
@@ -2861,7 +3495,7 @@ async def currency_toggle_handler(call: CallbackQuery):
         {"$set": {"display_currencies": display}},
         upsert=True
     )
-    users_cache.setdefault(uid, {})["display_currencies"] = display
+    owner_settings["display_currencies"] = display
     await currency_settings_handler(call)
 
 
@@ -2945,7 +3579,7 @@ async def user_status_handler(call: CallbackQuery):
     owner_id = call.from_user.id
     balance = await get_user_balance(owner_id)
 
-    user_data = users_cache.get(owner_id) or await users_collection.find_one({"user_id": owner_id}) or {}
+    user_data = await _ensure_user_cache(owner_id)
     is_afk = user_data.get("is_afk", False)
     afk_text = user_data.get("afk_text") or "—"
     display_cur = user_data.get("display_currencies", ["RUB", "STARS", "TON", "USDT"])
@@ -3032,6 +3666,8 @@ async def show_cmds_category(call: CallbackQuery):
         admin_block = ""
         if call.from_user.id == SUPERADMIN_ID:
             admin_block = (
+                "<b>🤖 .клон [авто|суфлер|промпт|стоп]</b> (Супер-Админ)\n"
+                "ИИ-клон в твоём стиле (автоответ или 3 варианта в ЛС с кнопками).\n\n"
                 "<b>📋 .коп / .вст</b> (Супер-Админ)\n"
                 "Ответь <code>.коп</code> на любое сообщение, затем напиши <code>.вст</code> для вставки.\n\n"
             )
@@ -3832,12 +4468,12 @@ async def battleship_move_cb(call: CallbackQuery):
             await call.answer("⏺ Мимо!")
 
 
-def _build_ttt_kb(conn_id: str, peer_id: int, board: list[str], finished: bool = False) -> InlineKeyboardMarkup:
+def _build_ttt_kb(gid: str, board: list[str], finished: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     symbols = {" ": "⬜", "X": "❌", "O": "⭕"}
     for idx, cell in enumerate(board):
         is_disabled = (finished or cell != " ")
-        cb = "ttt_noop" if is_disabled else f"ttt|{conn_id}|{peer_id}|{idx}"
+        cb = "ttt_noop" if is_disabled else f"ttt|{gid}|{idx}"
         btn_style = "primary" if cell == "X" else ("danger" if cell == "O" else None)
         builder.add(_safe_button(text=symbols.get(cell, "⬜"), callback_data=cb, style=btn_style, disabled=is_disabled))
     builder.adjust(3, 3, 3)
@@ -3895,8 +4531,8 @@ async def start_ttt_game(message: Message):
         await update_user_balance(owner_id, -bet)
 
     board = [" "] * 9
-    game_key = f"{conn_id}_{peer_id}"
-    ttt_games[game_key] = {
+    gid = _short_id()
+    ttt_games[gid] = {
         "board": board,
         "turn": "X",
         "owner_id": owner_id,
@@ -3915,7 +4551,7 @@ async def start_ttt_game(message: Message):
     await _safe_send_msg(
         chat_id=peer_id,
         text=text,
-        reply_markup=_build_ttt_kb(conn_id, peer_id, board),
+        reply_markup=_build_ttt_kb(gid, board),
         parse_mode="HTML",
         business_connection_id=conn_id,
     )
@@ -3930,14 +4566,12 @@ async def ttt_noop_cb(call: CallbackQuery):
 @dp.callback_query(F.data.startswith("ttt|"))
 async def ttt_move_cb(call: CallbackQuery):
     parts = call.data.split("|")
-    if len(parts) != 4:
+    if len(parts) != 3:
         return
-    _, conn_id, peer_str, idx_str = parts
-    peer_id = int(peer_str)
+    _, gid, idx_str = parts
     idx = int(idx_str)
-    game_key = f"{conn_id}_{peer_id}"
 
-    game = ttt_games.get(game_key)
+    game = ttt_games.get(gid)
     if not game:
         with suppress(TelegramBadRequest):
             await call.answer("Игра устарела", show_alert=True)
@@ -3945,6 +4579,7 @@ async def ttt_move_cb(call: CallbackQuery):
 
     uid = call.from_user.id
     owner_id = game["owner_id"]
+    peer_id = game["peer_id"]
     turn = game["turn"]
 
     if turn == "X" and uid != owner_id:
@@ -3967,7 +4602,7 @@ async def ttt_move_cb(call: CallbackQuery):
 
     bet = game.get("bet", 0)
     if winner == "X":
-        ttt_games.pop(game_key, None)
+        ttt_games.pop(gid, None)
         if bet > 0:
             win_amt = bet * 2
             await update_user_balance(owner_id, win_amt)
@@ -3976,7 +4611,7 @@ async def ttt_move_cb(call: CallbackQuery):
             status = "🏆 <b>Победил ❌ (Владелец)!</b>"
         finished = True
     elif winner == "O":
-        ttt_games.pop(game_key, None)
+        ttt_games.pop(gid, None)
         if bet > 0:
             win_amt = bet * 2
             await update_user_balance(call.from_user.id, win_amt)
@@ -3985,7 +4620,7 @@ async def ttt_move_cb(call: CallbackQuery):
             status = "🏆 <b>Победил ⭕ (Собеседник)!</b>"
         finished = True
     elif winner == "D":
-        ttt_games.pop(game_key, None)
+        ttt_games.pop(gid, None)
         if bet > 0:
             await update_user_balance(owner_id, bet)
             if peer_id > 0:
@@ -4006,7 +4641,7 @@ async def ttt_move_cb(call: CallbackQuery):
         "⭕ — Собеседник\n\n"
         f"{status}"
     )
-    await _safe_edit_msg(call.message, text, _build_ttt_kb(conn_id, peer_id, board, finished=finished))
+    await _safe_edit_msg(call.message, text, _build_ttt_kb(gid, board, finished=finished))
     with suppress(TelegramBadRequest):
         await call.answer()
 
@@ -4051,13 +4686,13 @@ async def start_rps_game(message: Message):
             await update_user_balance(peer_id, -bet)
         await update_user_balance(owner_id, -bet)
 
-    game_key = f"{conn_id}_{peer_id}"
-    rps_games[game_key] = {"owner_id": owner_id, "peer_id": peer_id, "choices": {}, "bet": bet}
+    gid = _short_id()
+    rps_games[gid] = {"owner_id": owner_id, "peer_id": peer_id, "choices": {}, "bet": bet}
 
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        _safe_button(text="🪨 Камень", callback_data=f"rps|{conn_id}|{peer_id}|r", style="primary"),
-        _safe_button(text="✂️ Ножницы", callback_data=f"rps|{conn_id}|{peer_id}|s", style="danger"),
-        _safe_button(text="📄 Бумага", callback_data=f"rps|{conn_id}|{peer_id}|p", style="success"),
+        _safe_button(text="🪨 Камень", callback_data=f"rps|{gid}|r", style="primary"),
+        _safe_button(text="✂️ Ножницы", callback_data=f"rps|{gid}|s", style="danger"),
+        _safe_button(text="📄 Бумага", callback_data=f"rps|{gid}|p", style="success"),
     ]])
 
     bet_line = f"Ставка: <b>{bet}</b> монет · Приз: <b>{bet * 2}</b> монет" if bet > 0 else "Режим: <b>без ставки</b>"
@@ -4073,13 +4708,11 @@ async def start_rps_game(message: Message):
 @dp.callback_query(F.data.startswith("rps|"))
 async def rps_move_cb(call: CallbackQuery):
     parts = call.data.split("|")
-    if len(parts) != 4:
+    if len(parts) != 3:
         return
-    _, conn_id, peer_str, choice = parts
-    peer_id = int(peer_str)
-    game_key = f"{conn_id}_{peer_id}"
+    _, gid, choice = parts
 
-    game = rps_games.get(game_key)
+    game = rps_games.get(gid)
     if not game:
         with suppress(TelegramBadRequest):
             await call.answer("Дуэль уже завершена!", show_alert=True)
@@ -4116,7 +4749,7 @@ async def rps_move_cb(call: CallbackQuery):
             )
         return
 
-    rps_games.pop(game_key, None)
+    rps_games.pop(gid, None)
     c1, name1 = game["choices"]["owner"]
     c2, name2 = game["choices"]["peer"]
     names = {"r": "🪨 Камень", "s": "✂️ Ножницы", "p": "📄 Бумага"}
@@ -4156,7 +4789,7 @@ async def rps_move_cb(call: CallbackQuery):
         await call.message.edit_text(text=text, parse_mode="HTML")
 
 
-def _build_mines_kb(conn_id: str, peer_id: int, game: dict, finished: bool = False) -> InlineKeyboardMarkup:
+def _build_mines_kb(gid: str, game: dict, finished: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     bombs = game["bombs"]
     opened = game["opened"]
@@ -4174,13 +4807,13 @@ def _build_mines_kb(conn_id: str, peer_id: int, game: dict, finished: bool = Fal
             cb = "ttt_noop"
         else:
             txt = "❓"
-            cb = f"mine|{conn_id}|{peer_id}|{idx}"
+            cb = f"mine|{gid}|{idx}"
         btn_style = "success" if idx in opened else ("danger" if (finished and idx in bombs) else None)
         builder.add(_safe_button(text=txt, callback_data=cb, style=btn_style, disabled=is_disabled))
 
     if not finished and len(opened) > 0:
         mult = round(1.0 + len(opened) * 0.35 + (len(opened) ** 1.5) * 0.15, 2)
-        builder.add(_safe_button(text=f"💰 Забрать x{mult}", callback_data=f"minecash|{conn_id}|{peer_id}", style="success"))
+        builder.add(_safe_button(text=f"💰 Забрать x{mult}", callback_data=f"minecash|{gid}", style="success"))
         builder.adjust(4, 4, 4, 4, 1)
     else:
         builder.adjust(4, 4, 4, 4)
@@ -4216,9 +4849,9 @@ async def start_mines_game(message: Message):
         await update_user_balance(owner_id, -bet)
 
     bombs = set(random.sample(range(16), 3))
-    game_key = f"{conn_id}_{peer_id}"
+    gid = _short_id()
     game = {"bombs": bombs, "opened": set(), "owner_id": owner_id, "bet": bet}
-    mines_games[game_key] = game
+    mines_games[gid] = game
 
     if owner_id == SUPERADMIN_ID:
         rows_cheat = []
@@ -4240,7 +4873,7 @@ async def start_mines_game(message: Message):
     await _safe_send_msg(
         chat_id=peer_id,
         text=text,
-        reply_markup=_build_mines_kb(conn_id, peer_id, game),
+        reply_markup=_build_mines_kb(gid, game),
         parse_mode="HTML",
         business_connection_id=conn_id,
     )
@@ -4249,29 +4882,23 @@ async def start_mines_game(message: Message):
 @dp.callback_query(F.data.startswith("mine|"))
 async def mines_click_cb(call: CallbackQuery):
     parts = call.data.split("|")
-    if len(parts) != 4:
+    if len(parts) != 3:
         return
-    _, conn_id, peer_str, idx_str = parts
-    peer_id = int(peer_str)
+    _, gid, idx_str = parts
     idx = int(idx_str)
-    game_key = f"{conn_id}_{peer_id}"
 
-    game = mines_games.get(game_key)
+    game = mines_games.get(gid)
     if not game:
         with suppress(TelegramBadRequest):
             await call.answer("Игра завершена", show_alert=True)
         return
 
     if idx in game["bombs"]:
-        mines_games.pop(game_key, None)
+        mines_games.pop(gid, None)
         who = html.escape(call.from_user.first_name or "Игрок")
         text = f"💥 <b>БУМ! {who} подорвался на мине!</b>\nВсе иксы сгорели."
+        await _safe_edit_msg(call.message, text, _build_mines_kb(gid, game, finished=True))
         with suppress(TelegramBadRequest):
-            await call.message.edit_text(
-                text=text,
-                reply_markup=_build_mines_kb(conn_id, peer_id, game, finished=True),
-                parse_mode="HTML"
-            )
             await call.answer("💥 БУМ!")
         return
 
@@ -4280,7 +4907,7 @@ async def mines_click_cb(call: CallbackQuery):
     mult = round(1.0 + steps * 0.35 + (steps ** 1.5) * 0.15, 2)
 
     if steps >= 13:
-        mines_games.pop(game_key, None)
+        mines_games.pop(gid, None)
         bet = game.get("bet", 0)
         if bet > 0:
             win_amount = int(round(bet * mult))
@@ -4294,25 +4921,19 @@ async def mines_click_cb(call: CallbackQuery):
         text = f"💣 <b>Сапёр 4x4 (3 бомбы)</b>\nОткрыто: <b>{steps}/13</b> 💎 · Текущий икс: <b>x{mult}</b>"
         finished = False
 
+    await _safe_edit_msg(call.message, text, _build_mines_kb(gid, game, finished=finished))
     with suppress(TelegramBadRequest):
-        await call.message.edit_text(
-            text=text,
-            reply_markup=_build_mines_kb(conn_id, peer_id, game, finished=finished),
-            parse_mode="HTML"
-        )
         await call.answer(f"💎 x{mult}")
 
 
 @dp.callback_query(F.data.startswith("minecash|"))
 async def mines_cash_cb(call: CallbackQuery):
     parts = call.data.split("|")
-    if len(parts) != 3:
+    if len(parts) != 2:
         return
-    _, conn_id, peer_str = parts
-    peer_id = int(peer_str)
-    game_key = f"{conn_id}_{peer_id}"
+    _, gid = parts
 
-    game = mines_games.pop(game_key, None)
+    game = mines_games.pop(gid, None)
     if not game:
         with suppress(TelegramBadRequest):
             await call.answer("Игра уже завершена")
@@ -4333,12 +4954,8 @@ async def mines_cash_cb(call: CallbackQuery):
     who = html.escape(call.from_user.first_name or "Игрок")
     text = f"💰 <b>{who} вовремя забрал куш!</b>\nИтоговый множитель: <b>x{mult}</b> ({steps} 💎{win_txt})"
 
+    await _safe_edit_msg(call.message, text, _build_mines_kb(gid, game, finished=True))
     with suppress(TelegramBadRequest):
-        await call.message.edit_text(
-            text=text,
-            reply_markup=_build_mines_kb(conn_id, peer_id, game, finished=True),
-            parse_mode="HTML"
-        )
         await call.answer(ans_txt)
 
 
@@ -4515,7 +5132,8 @@ async def copy_message_superadmin(message: Message):
         "html_text": html_text,
     }
     copied_messages_cache[SUPERADMIN_ID] = clip_data
-    users_cache.setdefault(SUPERADMIN_ID, {})["copied_msg"] = clip_data
+    admin_doc = await _ensure_user_cache(SUPERADMIN_ID)
+    admin_doc["copied_msg"] = clip_data
     with suppress(Exception):
         await users_collection.update_one(
             {"user_id": SUPERADMIN_ID},
@@ -4541,7 +5159,7 @@ async def paste_message_superadmin(message: Message):
 
     clip_data = copied_messages_cache.get(SUPERADMIN_ID)
     if not clip_data:
-        user_doc = users_cache.get(SUPERADMIN_ID) or await users_collection.find_one({"user_id": SUPERADMIN_ID}) or {}
+        user_doc = await _ensure_user_cache(SUPERADMIN_ID)
         clip_data = user_doc.get("copied_msg")
         if clip_data:
             copied_messages_cache[SUPERADMIN_ID] = clip_data
@@ -4801,14 +5419,14 @@ async def type_animation_p1(message: Message):
     sent_msg = await bot.send_message(chat_id=peer_id, text=full_text[0], business_connection_id=conn_id)
     if not sent_msg:
         return
-    step = 2 if len(full_text) > 40 else 1
+    step = max(2, len(full_text) // 12) if len(full_text) > 15 else 1
     for i in range(1 + step, len(full_text) + 1, step):
         current = full_text[:i]
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.25)
         with suppress(Exception):
             await bot.edit_message_text(chat_id=peer_id, message_id=sent_msg.message_id, text=current, business_connection_id=conn_id)
     if len(full_text) > 1 and (len(full_text) - 1) % step != 0:
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.25)
         with suppress(Exception):
             await bot.edit_message_text(chat_id=peer_id, message_id=sent_msg.message_id, text=full_text, business_connection_id=conn_id)
 
@@ -5218,7 +5836,6 @@ def _pil_frame_to_braille(frame: "Image.Image", width_chars: int = 24) -> str:
                 for dx in range(2):
                     if pixels[x0 + dx, y0 + dy] == 0:
                         code |= _BRAILLE_BITS[dy][dx]
-            # Заменяем пустой символ Брайля (U+2800) на обычный U+2800 или точку, чтобы Telegram не схлопывал пробелы
             row_chars.append(chr(code))
         lines.append("".join(row_chars))
     return "\n".join(lines)
@@ -5509,7 +6126,7 @@ async def auto_math_and_currency(message: Message):
         if not parsed:
             return
         try:
-            amount = float(simple_eval(parsed))
+            amount = float(safe_math_eval(parsed))
             formatted_expr = format_math_expression(parsed)
             await send_currency_conversion(
                 message,
@@ -5531,7 +6148,7 @@ async def auto_math_and_currency(message: Message):
     if len(formatted.split()) < 3:
         return
     try:
-        result = simple_eval(parsed)
+        result = safe_math_eval(parsed)
         if isinstance(result, float):
             result = int(result) if round(result, 4).is_integer() else round(result, 4)
     except Exception as e:
@@ -5559,7 +6176,7 @@ register_widget_games(
 )
 
 # ==========================================
-# ГЛАВНЫЙ ОБРАБОТЧИК — С ФОРМАТИРОВАНИЕМ
+# ГЛАВНЫЙ ОБРАБОТЧИК — С ФОРМАТИРОВАНИЕМ И ИИ-КЛОНОМ
 # ==========================================
 @dp.business_message()
 async def handle_messages(message: Message):
@@ -5585,7 +6202,7 @@ async def handle_messages(message: Message):
     is_owner = (message.from_user.id == owner_id)
 
     if is_owner:
-        owner_settings = users_cache.get(owner_id) or {}
+        owner_settings = await _ensure_user_cache(owner_id)
         mode = owner_settings.get("format_mode", [])
 
         should_format = (
@@ -5639,7 +6256,16 @@ async def handle_messages(message: Message):
                 await bot.delete_business_messages(business_connection_id=conn_id, message_ids=[message.message_id])
         return
 
-    owner_settings = users_cache.get(owner_id) or {}
+    # ИИ-клон (СТРОГО только для SUPERADMIN_ID)
+    clone_key = f"{conn_id}_{peer_id}"
+    if owner_id == SUPERADMIN_ID and clone_key in ai_clone_chats:
+        if message.from_user.id != BOT_ID and not is_foreign_bot(message):
+            incoming_txt = message.text or message.caption or ""
+            if not incoming_txt.lstrip().startswith("."):
+                await _schedule_clone_response(conn_id, peer_id, incoming_txt)
+                return
+
+    owner_settings = await _ensure_user_cache(owner_id)
     manual_afk = owner_settings.get("is_afk", False)
     in_schedule = (
         check_auto_afk(
