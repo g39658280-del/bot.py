@@ -2,6 +2,7 @@ import os
 import io
 import gc
 import uuid
+import hashlib
 import asyncio
 import random
 import html
@@ -1131,8 +1132,12 @@ async def show_menu(call: CallbackQuery, caption: str, kb, with_photo: bool = Tr
     except TelegramBadRequest as e:
         if "not modified" not in str(e).lower():
             print(f"show_menu TB: {e}")
+            with suppress(Exception):
+                await call.answer("⚠️ Не удалось обновить меню", show_alert=False)
     except Exception as e:
         print(f"show_menu error: {e}")
+        with suppress(Exception):
+            await call.answer("⚠️ Ошибка обновления меню", show_alert=False)
 
 
 # ==========================================
@@ -2330,6 +2335,8 @@ async def _warmup_db_and_caches():
 
     with suppress(Exception):
         await archive_collection.create_index([("owner_id", 1), ("conn_id", 1), ("chat_id", 1), ("created_at", -1)])
+        await archive_collection.create_index([("owner_id", 1), ("is_deleted", 1)])
+        await archive_collection.create_index([("owner_id", 1), ("is_edited", 1)])
         await archive_collection.create_index([("conn_id", 1), ("chat_id", 1), ("message_id", 1)])
         await archive_collection.create_index([("user_id", 1)])
         await archive_collection.create_index([("conn_id", 1), ("chat_id", 1), ("is_owner", 1), ("created_at", -1)])
@@ -2554,17 +2561,50 @@ async def format_preview_handler(call: CallbackQuery):
 # ==========================================
 # МЕНЮ УДАЛЁНОК
 # ==========================================
-@dp.callback_query(F.data == "deleted_menu")
-async def deleted_menu_handler(call: CallbackQuery):
+DELETED_CHATS_PER_PAGE = 10
+_del_conn_map: dict[str, str] = {}
+
+
+def _short_conn_key(conn_id: str) -> str:
+    key = hashlib.md5(str(conn_id).encode("utf-8")).hexdigest()[:8]
+    _del_conn_map[key] = str(conn_id)
+    return key
+
+
+async def _resolve_conn_key(ckey: str, owner_id: int) -> str | None:
+    if ckey in _del_conn_map:
+        return _del_conn_map[ckey]
+    if ckey in connections_cache:
+        return ckey
+    for cid in connections_cache.keys():
+        if hashlib.md5(str(cid).encode("utf-8")).hexdigest()[:8] == ckey:
+            _del_conn_map[ckey] = cid
+            return cid
+    try:
+        distinct_conns = await archive_collection.distinct("conn_id", {"owner_id": owner_id})
+        for cid in distinct_conns:
+            if cid and hashlib.md5(str(cid).encode("utf-8")).hexdigest()[:8] == ckey:
+                _del_conn_map[ckey] = str(cid)
+                return str(cid)
+    except Exception as e:
+        print(f"_resolve_conn_key error: {e}")
+    return None
+
+
+async def _render_deleted_menu(call: CallbackQuery, page: int = 0):
     if call.from_user.id != SUPERADMIN_ID and not await is_bot_connected(call.from_user.id):
         kb = get_connect_kb()
         await show_menu(call, get_connect_text(), kb, with_photo=True)
+        with suppress(TelegramBadRequest):
+            await call.answer()
         return
 
     owner_id = call.from_user.id
     pipeline = [
         {"$match": {
             "owner_id": owner_id,
+            "conn_id": {"$ne": None},
+            "chat_id": {"$ne": None},
             "$or": [{"is_deleted": True}, {"is_edited": True}]
         }},
         {"$group": {
@@ -2576,44 +2616,108 @@ async def deleted_menu_handler(call: CallbackQuery):
         }},
         {"$sort": {"del_count": -1, "edit_count": -1}},
     ]
-    chats = await archive_collection.aggregate(pipeline).to_list(length=None)
-
-    builder = InlineKeyboardBuilder()
-    if not chats:
-        builder.button(text="🔙 Назад", callback_data="user_main")
-        await show_menu(call, "🗑 <b>Удалённые и изменения</b>\n\nПока пусто.", builder.as_markup(), with_photo=True)
+    try:
+        chats = await archive_collection.aggregate(pipeline).to_list(length=500)
+    except Exception as e:
+        print(f"deleted_menu aggregate error: {e}")
+        with suppress(TelegramBadRequest):
+            await call.answer("⚠️ Ошибка загрузки из БД", show_alert=True)
         return
 
-    for ch in chats:
+    if not chats:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="user_main")]
+        ])
+        await show_menu(call, "🗑 <b>Удалённые и изменения</b>\n\nПока пусто.", kb, with_photo=True)
+        with suppress(TelegramBadRequest):
+            await call.answer()
+        return
+
+    total_chats = len(chats)
+    total_pages = max(1, (total_chats + DELETED_CHATS_PER_PAGE - 1) // DELETED_CHATS_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start_idx = page * DELETED_CHATS_PER_PAGE
+    page_chats = chats[start_idx:start_idx + DELETED_CHATS_PER_PAGE]
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for ch in page_chats:
         conn_id = ch["_id"]["conn_id"]
         chat_id = ch["_id"]["chat_id"]
+        ckey = _short_conn_key(conn_id)
         name = ch.get("first_name") or "Без имени"
-        uname = f"@{ch['username']}" if ch.get("username") else ""
+        uname = f" @{ch['username']}" if ch.get("username") else ""
         del_c = ch.get("del_count", 0)
         edit_c = ch.get("edit_count", 0)
         parts_label = []
-        if del_c: parts_label.append(f"🗑{del_c}")
-        if edit_c: parts_label.append(f"✏️{edit_c}")
-        label = f"{name} {uname} · {' '.join(parts_label)}"
-        builder.button(text=label[:60], callback_data=f"delchat|{conn_id}|{chat_id}")
+        if del_c:
+            parts_label.append(f"🗑{del_c}")
+        if edit_c:
+            parts_label.append(f"✏️{edit_c}")
+        label = f"{name}{uname} · {' '.join(parts_label)}"
+        rows.append([InlineKeyboardButton(text=label[:60], callback_data=f"delchat|{ckey}|{chat_id}")])
 
-    builder.button(text="🔙 Назад", callback_data="user_main")
-    builder.adjust(1)
-    await show_menu(call, "🗑 <b>Собеседники (удалённые / изменения):</b>", builder.as_markup(), with_photo=True)
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="⬅️", callback_data=f"delmenu|{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="delmenu_noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton(text="➡️", callback_data=f"delmenu|{page + 1}"))
+        rows.append(nav_row)
+
+    rows.append([InlineKeyboardButton(text="🔙 Назад", callback_data="user_main")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+
+    header = (
+        f"🗑 <b>Собеседники (удалённые / изменения):</b>\n"
+        f"Всего чатов: <b>{total_chats}</b> · Стр. <b>{page + 1}/{total_pages}</b>"
+    )
+    await show_menu(call, header, kb, with_photo=True)
+    with suppress(TelegramBadRequest):
+        await call.answer()
+
+
+@dp.callback_query(F.data == "deleted_menu")
+async def deleted_menu_handler(call: CallbackQuery):
+    await _render_deleted_menu(call, page=0)
+
+
+@dp.callback_query(F.data.startswith("delmenu|"))
+async def deleted_menu_page_handler(call: CallbackQuery):
+    parts = call.data.split("|")
+    if len(parts) != 2 or not parts[1].isdigit():
+        with suppress(TelegramBadRequest):
+            await call.answer()
+        return
+    await _render_deleted_menu(call, page=int(parts[1]))
+
+
+@dp.callback_query(F.data == "delmenu_noop")
+async def deleted_menu_noop_handler(call: CallbackQuery):
+    with suppress(TelegramBadRequest):
+        await call.answer()
 
 
 @dp.callback_query(F.data.startswith("delchat|"))
 async def deleted_chat_handler(call: CallbackQuery):
     if call.from_user.id != SUPERADMIN_ID and not await is_bot_connected(call.from_user.id):
+        with suppress(TelegramBadRequest):
+            await call.answer()
         return
     parts = call.data.split("|")
     if len(parts) != 3:
         with suppress(TelegramBadRequest):
             await call.answer("Ошибка навигации", show_alert=True)
         return
-    _, conn_id, chat_id_str = parts
+    _, ckey, chat_id_str = parts
     chat_id = int(chat_id_str)
     owner_id = call.from_user.id
+    conn_id = await _resolve_conn_key(ckey, owner_id)
+    if not conn_id:
+        with suppress(TelegramBadRequest):
+            await call.answer("Чат не найден, обновите меню", show_alert=True)
+        return
+    short_key = _short_conn_key(conn_id)
 
     base = {"owner_id": owner_id, "conn_id": conn_id, "chat_id": chat_id}
     del_total = await archive_collection.count_documents({**base, "is_deleted": True})
@@ -2621,11 +2725,11 @@ async def deleted_chat_handler(call: CallbackQuery):
 
     builder = InlineKeyboardBuilder()
     if del_total:
-        builder.button(text=f"📋 Все удалённые ({del_total})", callback_data=f"delshow|{conn_id}|{chat_id}|del|0")
+        builder.button(text=f"📋 Все удалённые ({del_total})", callback_data=f"delshow|{short_key}|{chat_id}|del|0")
     if edit_total:
-        builder.button(text=f"✏️ Все изменения ({edit_total})", callback_data=f"delshow|{conn_id}|{chat_id}|edit|0")
+        builder.button(text=f"✏️ Все изменения ({edit_total})", callback_data=f"delshow|{short_key}|{chat_id}|edit|0")
     if del_total + edit_total > 30:
-        builder.button(text="📥 Скачать архивом", callback_data=f"deldl|{conn_id}|{chat_id}")
+        builder.button(text="📥 Скачать архивом", callback_data=f"deldl|{short_key}|{chat_id}")
     builder.button(text="🔙 Назад", callback_data="deleted_menu")
     builder.adjust(1)
 
@@ -2636,6 +2740,8 @@ async def deleted_chat_handler(call: CallbackQuery):
         f"Изменено: <b>{edit_total}</b>",
         builder.as_markup(), with_photo=True
     )
+    with suppress(TelegramBadRequest):
+        await call.answer()
 
 
 PAGE_SIZE = 10
@@ -2703,10 +2809,16 @@ async def show_deleted_messages(call: CallbackQuery):
         with suppress(TelegramBadRequest):
             await call.answer("Ошибка", show_alert=True)
         return
-    _, conn_id, chat_id_str, mode, offset_str = parts
+    _, ckey, chat_id_str, mode, offset_str = parts
     chat_id = int(chat_id_str)
     offset = int(offset_str)
     owner_id = call.from_user.id
+    conn_id = await _resolve_conn_key(ckey, owner_id)
+    if not conn_id:
+        with suppress(TelegramBadRequest):
+            await call.answer("Чат не найден, обновите меню", show_alert=True)
+        return
+    short_key = _short_conn_key(conn_id)
 
     text, shown, total, has_more = await _render_page(conn_id, chat_id, owner_id, mode, offset)
     if not text:
@@ -2718,9 +2830,9 @@ async def show_deleted_messages(call: CallbackQuery):
     if has_more:
         builder.button(
             text=f"⬇️ Показать ещё {min(PAGE_SIZE, total - offset - shown)}",
-            callback_data=f"delshow|{conn_id}|{chat_id}|{mode}|{offset + shown}"
+            callback_data=f"delshow|{short_key}|{chat_id}|{mode}|{offset + shown}"
         )
-    builder.button(text="🔙 К собеседнику", callback_data=f"delchat|{conn_id}|{chat_id}")
+    builder.button(text="🔙 К собеседнику", callback_data=f"delchat|{short_key}|{chat_id}")
     builder.adjust(1)
 
     with suppress(Exception):
@@ -2774,9 +2886,14 @@ async def download_archive(call: CallbackQuery):
         with suppress(TelegramBadRequest):
             await call.answer("Ошибка", show_alert=True)
         return
-    _, conn_id, chat_id_str = parts
+    _, ckey, chat_id_str = parts
     chat_id = int(chat_id_str)
     owner_id = call.from_user.id
+    conn_id = await _resolve_conn_key(ckey, owner_id)
+    if not conn_id:
+        with suppress(TelegramBadRequest):
+            await call.answer("Чат не найден, обновите меню", show_alert=True)
+        return
 
     # Ограничение в 1000 записей для экономии 512 МБ RAM на Render
     msgs = await archive_collection.find(
